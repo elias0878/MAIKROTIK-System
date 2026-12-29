@@ -83,7 +83,9 @@ class MikroTikPortalApp : Application() {
             identityResolver = identityResolver,
             dnsFilterServer = dnsFilterServer,
             configRepository = configRepository,
-            adminSessionManager = adminSessionManager
+            adminSessionManager = adminSessionManager,
+            shellManager = shellManager,
+            networkMonitor = networkMonitor
         )
 
         networkMonitor.startListening()

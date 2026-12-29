@@ -1,6 +1,9 @@
 package com.agon.app.server
 
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.agon.app.data.ConfigRepository
 import com.agon.app.db.VoucherAuthResult
 import com.agon.app.db.VoucherRepository
@@ -12,14 +15,18 @@ import com.agon.app.model.ClientStatus
 import com.agon.app.model.LoginCustomization
 import com.agon.app.model.PortalConfig
 import com.agon.app.model.RestrictionType
+import com.agon.app.model.SystemHealthSnapshot
 import com.agon.app.model.Voucher
 import com.agon.app.model.VoucherProfile
 import com.agon.app.model.VoucherStatus
 import com.agon.app.root.ClientIdentityResolver
 import com.agon.app.root.IptablesController
+import com.agon.app.root.NetworkMonitorManager
+import com.agon.app.root.RootShellManager
 import com.agon.app.root.TetheringController
 import com.agon.app.root.TrafficControlManager
 import com.agon.app.root.computeClientStatus
+import com.agon.app.service.CaptivePortalService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,7 +71,9 @@ class MikrotikHttpServer(
     private val identityResolver: ClientIdentityResolver,
     private val dnsFilterServer: DnsFilterServer,
     private val configRepository: ConfigRepository,
-    private val adminSessionManager: AdminSessionManager
+    private val adminSessionManager: AdminSessionManager,
+    private val shellManager: RootShellManager,
+    private val networkMonitor: NetworkMonitorManager
 ) {
 
     companion object {
@@ -426,6 +435,78 @@ class MikrotikHttpServer(
     // ADMIN PANEL
     // -----------------------------------------------------------------------------------------
 
+    private fun sanitizeReturnTo(raw: String?, fallback: String = "/admin/dashboard"): String {
+        val candidate = raw?.trim().orEmpty()
+        return if (candidate.startsWith("/admin/") && !candidate.startsWith("//") && !candidate.contains('\r') && !candidate.contains('\n')) {
+            candidate
+        } else fallback
+    }
+
+    private fun isValidIpv4(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+    }
+
+    private fun isValidIfaceName(name: String): Boolean =
+        name.matches(Regex("^[a-zA-Z0-9_.:-]{1,24}$"))
+
+    private fun appendMsg(path: String, message: String): String {
+        val base = path.substringBefore('?')
+        return "$base?msg=${AdminV4Templates.urlEncode(message)}"
+    }
+
+    private fun buildLiveHealthSnapshot(): SystemHealthSnapshot {
+        val base = CaptivePortalService.globalHealth.value
+        val (ramUsed, ramTotal) = networkMonitor.getRamUsageMb()
+        val (batPct, batTemp) = networkMonitor.getBatteryInfo()
+        return base.copy(
+            isRootAvailable = shellManager.isRootAvailable.value,
+            rootMethod = shellManager.rootMethod.value,
+            httpServerAlive = isHttpSocketAlive(),
+            httpsServerAlive = isHttpsSocketAlive(),
+            dnsFilterAlive = dnsFilterServer.isRunning,
+            androidVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            ramUsedMb = ramUsed,
+            ramTotalMb = ramTotal,
+            batteryPercent = batPct,
+            batteryTempC = batTemp,
+            smartHttpsActive = config.smartHttpsMode,
+            lastCheckTimestamp = System.currentTimeMillis()
+        )
+    }
+
+    private fun isPortalServiceRunning(): Boolean =
+        CaptivePortalService.globalRunning.value || _isRunning.value
+
+    private fun sendAdminRedirect(output: OutputStream, location: String) {
+        output.write(("HTTP/1.1 302 Found\r\nLocation: $location\r\nCache-Control: no-store\r\n" +
+            "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
+        output.flush()
+    }
+
+    private fun sendAdminRedirectWithCookie(output: OutputStream, location: String, cookie: String) {
+        output.write(("HTTP/1.1 302 Found\r\nLocation: $location\r\nSet-Cookie: $cookie\r\n" +
+            "Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
+        output.flush()
+    }
+
+    private fun startPortalServiceAction(action: String) {
+        val intent = Intent(appContext, CaptivePortalService::class.java).apply {
+            this.action = action
+        }
+        try {
+            if (action == CaptivePortalService.ACTION_STOP) {
+                appContext.startService(intent)
+            } else {
+                ContextCompat.startForegroundService(appContext, intent)
+            }
+        } catch (_: Exception) {
+            try { appContext.startService(intent) } catch (_: Exception) {}
+        }
+    }
+
     private suspend fun handleAdminRequest(request: HttpRequest, output: OutputStream) {
         val path = request.path
         val method = request.method.uppercase(Locale.ROOT)
@@ -438,39 +519,180 @@ class MikrotikHttpServer(
                 val creds = configRepository.credentialsFlow.value
                 if (username == creds.username && password == creds.password) {
                     val token = adminSessionManager.createSession()
-                    sendRedirectWithCookie(output, "/admin/dashboard", "${AdminSessionManager.COOKIE_NAME}=$token; Path=/; HttpOnly; SameSite=Lax")
+                    sendAdminRedirectWithCookie(output, "/admin/dashboard", "${AdminSessionManager.COOKIE_NAME}=$token; Path=/; HttpOnly; SameSite=Lax")
                 } else {
                     sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderLoginPage(config.companyName, "اسم المستخدم أو كلمة المرور غير صحيحة"))
                 }
             } else {
-                if (adminSessionManager.isValid(cookieToken)) sendRedirect(output, "/admin/dashboard")
+                if (adminSessionManager.isValid(cookieToken)) sendAdminRedirect(output, "/admin/dashboard")
                 else sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderLoginPage(config.companyName))
             }
             return
         }
         if (path == "/admin/logout") {
             adminSessionManager.invalidate(cookieToken)
-            sendRedirectWithCookie(output, "/admin/login", "${AdminSessionManager.COOKIE_NAME}=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+            sendAdminRedirectWithCookie(output, "/admin/login", "${AdminSessionManager.COOKIE_NAME}=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
             return
         }
-        if (!adminSessionManager.isValid(cookieToken)) { sendRedirect(output, "/admin/login"); return }
+        if (!adminSessionManager.isValid(cookieToken)) { sendAdminRedirect(output, "/admin/login"); return }
+
+        val portalRunning = CaptivePortalService.globalRunning.value
 
         when {
             path == "/admin" || path == "/admin/dashboard" -> {
+                networkMonitor.refreshNetworkStatus()
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderDashboard(
-                    config, repository.getAllVouchersSync(), repository.getAllProfilesSync(),
-                    sessionMap.values.toList(), _isRunning.value
+                    config = config,
+                    vouchers = repository.getAllVouchersSync(),
+                    profiles = repository.getAllProfilesSync(),
+                    sessions = sessionMap.values.toList(),
+                    isPortalRunning = portalRunning,
+                    health = buildLiveHealthSnapshot(),
+                    activeNet = networkMonitor.activeNetwork.value,
+                    lastSetupReport = CaptivePortalService.instance?.lastSetupReport?.value,
+                    message = request.params["msg"]
                 ))
             }
 
+            // ---- PORTAL MASTER ACTIONS ----
+            path == "/admin/portal/toggle" && method == "POST" -> {
+                val returnTo = sanitizeReturnTo(request.params["returnTo"])
+                val msg = if (portalRunning) {
+                    startPortalServiceAction(CaptivePortalService.ACTION_STOP)
+                    "تم إرسال أمر إيقاف خدمة البوابة"
+                } else {
+                    startPortalServiceAction(CaptivePortalService.ACTION_START)
+                    "تم تشغيل خدمة البوابة وحماية الشبكة"
+                }
+                sendAdminRedirect(output, appendMsg(returnTo, msg))
+            }
+
+            path == "/admin/portal/smart-setup" && method == "POST" -> {
+                val returnTo = sanitizeReturnTo(request.params["returnTo"])
+                val svc = CaptivePortalService.instance
+                val msg = if (svc != null) {
+                    val report = svc.runSmartAutoSetup()
+                    report.summary.ifBlank { "تم تنفيذ الإعداد التلقائي الذكي" }
+                } else {
+                    startPortalServiceAction(CaptivePortalService.ACTION_SMART_SETUP)
+                    "جاري تشغيل الخدمة وتنفيذ الإعداد التلقائي الذكي..."
+                }
+                sendAdminRedirect(output, appendMsg(returnTo, msg))
+            }
+
+            path == "/admin/portal/heal" && method == "POST" -> {
+                val returnTo = sanitizeReturnTo(request.params["returnTo"])
+                val svc = CaptivePortalService.instance
+                val msg = if (svc != null) {
+                    svc.performSelfHealCheck(forceRepair = true)
+                    "تم فحص طبقات الحماية وتنفيذ الإصلاح الذاتي"
+                } else {
+                    startPortalServiceAction(CaptivePortalService.ACTION_START)
+                    "تم تشغيل الخدمة لتهيئة قواعد الحماية والفحص الذاتي"
+                }
+                sendAdminRedirect(output, appendMsg(returnTo, msg))
+            }
+
+            // ---- NETWORK & SERVER SCREEN ----
+            path == "/admin/network" && method == "GET" -> {
+                val activeNet = networkMonitor.refreshNetworkStatus()
+                sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderNetwork(
+                    config = config,
+                    activeNet = activeNet,
+                    availableNetworks = networkMonitor.availableNetworks.value,
+                    health = buildLiveHealthSnapshot(),
+                    isPortalRunning = portalRunning,
+                    message = request.params["msg"]
+                ))
+            }
+
+            path == "/admin/network/scan" && method == "POST" -> {
+                networkMonitor.scanAvailableNetworks()
+                val msg = networkMonitor.lastActionMessage.value ?: "تم تحديث قائمة الشبكات المتوفرة"
+                sendAdminRedirect(output, appendMsg("/admin/network", msg))
+            }
+
+            path == "/admin/network/reconnect" && method == "POST" -> {
+                val msg = networkMonitor.reconnectWifi()
+                sendAdminRedirect(output, appendMsg("/admin/network", msg))
+            }
+
+            path == "/admin/network/connect" && method == "POST" -> {
+                val ssid = request.params["ssid"]?.trim().orEmpty()
+                val password = request.params["password"].orEmpty()
+                val security = request.params["security"]?.trim().orEmpty()
+                val msg = if (ssid.isNotBlank()) {
+                    networkMonitor.connectToNetwork(ssid, password, security)
+                } else {
+                    "اسم الشبكة غير صالح"
+                }
+                sendAdminRedirect(output, appendMsg("/admin/network", msg))
+            }
+
+            path == "/admin/network/interface" && method == "POST" -> {
+                val iface = request.params["interfaceName"]?.trim().orEmpty()
+                val gwIp = request.params["gatewayIp"]?.trim().orEmpty()
+                val msg = if (isValidIfaceName(iface) && isValidIpv4(gwIp)) {
+                    val upstream = tetheringController.detectUpstreamInterface(iface)
+                    configRepository.updateConfig(config.copy(
+                        hotspotInterface = iface,
+                        gatewayIp = gwIp,
+                        upstreamInterface = upstream
+                    ))
+                    onRulesDirty?.invoke()
+                    "تم تعيين $iface ($gwIp) كبوابة للهوتسبوت"
+                } else {
+                    "بيانات الواجهة أو عنوان IP غير صالحة"
+                }
+                sendAdminRedirect(output, appendMsg("/admin/network", msg))
+            }
+
+            // ---- LIVE ROOT TERMINAL ----
+            path == "/admin/terminal" && method == "GET" -> {
+                sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderTerminal(
+                    config = config,
+                    logs = shellManager.logsFlow.value,
+                    isRoot = shellManager.isRootAvailable.value,
+                    rootMethod = shellManager.rootMethod.value,
+                    isPortalRunning = portalRunning,
+                    message = request.params["msg"]
+                ))
+            }
+
+            path == "/admin/terminal/exec" && method == "POST" -> {
+                val cmd = request.params["command"]?.trim().orEmpty()
+                val msg = if (cmd.isNotBlank()) {
+                    val res = shellManager.execute(cmd, requireRoot = true)
+                    "تم تنفيذ الأمر (exit ${res.exitCode})"
+                } else {
+                    "يرجى كتابة أمر أولاً"
+                }
+                sendAdminRedirect(output, appendMsg("/admin/terminal", msg))
+            }
+
+            path == "/admin/terminal/clear" && method == "POST" -> {
+                shellManager.clearLogs()
+                sendAdminRedirect(output, appendMsg("/admin/terminal", "تم مسح سجل الطرفية"))
+            }
+
+            // ---- ADMIN TELEMETRY JSON ----
+            path == "/admin/api/telemetry" && method == "GET" -> {
+                fun jsonEscape(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+                val h = buildLiveHealthSnapshot()
+                val n = networkMonitor.activeNetwork.value
+                val json = """{"portalRunning":$portalRunning,"healthy":${h.isHealthy},"root":${h.isRootAvailable},"rootMethod":"${jsonEscape(h.rootMethod)}","ssid":"${jsonEscape(n.connectedSsid)}","transport":"${jsonEscape(n.transportLabel)}","clients":${sessionMap.size},"authClients":${sessionMap.values.count { it.isAuthenticated }},"ramUsedMb":${h.ramUsedMb},"ramTotalMb":${h.ramTotalMb},"batteryPercent":${h.batteryPercent},"batteryTempC":${h.batteryTempC},"uptimeSeconds":${h.serviceUptimeSeconds},"selfHealCount":${h.selfHealCount}}"""
+                sendJsonResponse(output, 200, json)
+            }
+
+            // ---- VOUCHERS ----
             path == "/admin/vouchers" && method == "GET" ->
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderVouchers(
-                    config, repository.getAllVouchersSync(), repository.getAllProfilesSync(), request.params["msg"]))
+                    config, repository.getAllVouchersSync(), repository.getAllProfilesSync(), request.params["msg"], portalRunning))
 
             path == "/admin/vouchers/edit" && method == "GET" -> {
                 val voucher = request.params["code"]?.let { repository.getVoucherByCode(it) }
-                if (voucher == null) sendRedirect(output, "/admin/vouchers")
-                else sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderVoucherEdit(config, voucher, repository.getAllProfilesSync()))
+                if (voucher == null) sendAdminRedirect(output, "/admin/vouchers")
+                else sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderVoucherEdit(config, voucher, repository.getAllProfilesSync(), portalRunning))
             }
 
             path == "/admin/vouchers/create" && method == "POST" -> {
@@ -479,16 +701,16 @@ class MikrotikHttpServer(
                     val profile = request.params["profileId"]?.let { repository.getProfileById(it) }
                     repository.insertVoucher(Voucher(
                         code = code.uppercase(Locale.ROOT),
-                        profileName = profile?.name ?: "Custom",
-                        timeLimitMinutes = request.params["timeLimitMinutes"]?.toIntOrNull() ?: (profile?.timeLimitMinutes ?: 60),
-                        dataLimitMb = request.params["dataLimitMb"]?.toLongOrNull() ?: (profile?.dataLimitMb ?: 1024L),
-                        downloadSpeedKbps = request.params["downloadSpeedKbps"]?.toIntOrNull() ?: (profile?.downloadSpeedKbps ?: 2048),
-                        uploadSpeedKbps = request.params["uploadSpeedKbps"]?.toIntOrNull() ?: (profile?.uploadSpeedKbps ?: 1024),
+                        profileName = profile?.name ?: "مخصصة",
+                        timeLimitMinutes = request.params["timeLimitMinutes"]?.toIntOrNull()?.coerceAtLeast(0) ?: (profile?.timeLimitMinutes ?: 60),
+                        dataLimitMb = request.params["dataLimitMb"]?.toLongOrNull()?.coerceAtLeast(0L) ?: (profile?.dataLimitMb ?: 1024L),
+                        downloadSpeedKbps = request.params["downloadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: (profile?.downloadSpeedKbps ?: 2048),
+                        uploadSpeedKbps = request.params["uploadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: (profile?.uploadSpeedKbps ?: 1024),
                         status = VoucherStatus.UNUSED,
                         customerNotes = request.params["customerNotes"] ?: ""
                     ))
                 }
-                sendRedirect(output, "/admin/vouchers?msg=Voucher+created")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم إنشاء القسيمة بنجاح"))
             }
 
             path == "/admin/vouchers/batch" && method == "POST" -> {
@@ -496,7 +718,7 @@ class MikrotikHttpServer(
                     ?: VoucherProfile.DEFAULT_PROFILES.first()
                 val count = request.params["count"]?.toIntOrNull()?.coerceIn(1, 500) ?: 10
                 repository.generateBatchVouchers(count, profile, request.params["prefix"]?.ifBlank { "MT-" } ?: "MT-", 6, request.params["notes"] ?: "")
-                sendRedirect(output, "/admin/vouchers?msg=$count+vouchers+generated")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم توليد $count قسيمة بنجاح"))
             }
 
             path == "/admin/vouchers/edit" && method == "POST" -> {
@@ -505,16 +727,16 @@ class MikrotikHttpServer(
                     val status = try { VoucherStatus.valueOf(request.params["status"] ?: "UNUSED") } catch (e: Exception) { VoucherStatus.UNUSED }
                     repository.editVoucher(
                         code, request.params["profileName"] ?: "Default Plan",
-                        request.params["timeLimitMinutes"]?.toIntOrNull() ?: 0,
-                        request.params["dataLimitMb"]?.toLongOrNull() ?: 0L,
-                        request.params["downloadSpeedKbps"]?.toIntOrNull() ?: 0,
-                        request.params["uploadSpeedKbps"]?.toIntOrNull() ?: 0,
-                        request.params["simultaneousDevices"]?.toIntOrNull() ?: 1,
+                        request.params["timeLimitMinutes"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        request.params["dataLimitMb"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                        request.params["downloadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        request.params["uploadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        request.params["simultaneousDevices"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1,
                         status, request.params["customerNotes"] ?: ""
                     )
                     if (status == VoucherStatus.REVOKED || status == VoucherStatus.EXPIRED) adminKickByVoucherCode(code)
                 }
-                sendRedirect(output, "/admin/vouchers?msg=Voucher+updated")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم تحديث القسيمة بنجاح"))
             }
 
             path == "/admin/vouchers/extend" && method == "POST" -> {
@@ -525,29 +747,30 @@ class MikrotikHttpServer(
                     if (minutes > 0) repository.extendVoucherTime(code, minutes)
                     if (mb > 0) repository.extendVoucherData(code, mb)
                 }
-                sendRedirect(output, "/admin/vouchers?msg=Voucher+extended")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم تمديد القسيمة بنجاح"))
             }
 
             path == "/admin/vouchers/revoke" && method == "POST" -> {
                 val code = request.params["code"].orEmpty()
                 if (code.isNotBlank()) { repository.revokeVoucher(code); adminKickByVoucherCode(code) }
-                sendRedirect(output, "/admin/vouchers?msg=Voucher+revoked")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم إلغاء القسيمة وفصل الجهاز"))
             }
 
             path == "/admin/vouchers/delete" && method == "POST" -> {
                 request.params["id"]?.toLongOrNull()?.let { repository.deleteVoucher(it) }
-                sendRedirect(output, "/admin/vouchers?msg=Voucher+deleted")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم حذف القسيمة"))
             }
 
             path == "/admin/vouchers/deleteall" && method == "POST" -> {
                 repository.deleteAllVouchers()
-                sendRedirect(output, "/admin/vouchers?msg=All+vouchers+cleared")
+                sendAdminRedirect(output, appendMsg("/admin/vouchers", "تم حذف جميع القسائم"))
             }
 
+            // ---- PROFILES ----
             path == "/admin/profiles" && method == "GET" -> {
                 val profiles = repository.getAllProfilesSync()
                 val editing = request.params["edit"]?.let { id -> profiles.firstOrNull { it.id == id } }
-                sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderProfiles(config, profiles, editing))
+                sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderProfiles(config, profiles, editing, portalRunning))
             }
 
             path == "/admin/profiles/save" && method == "POST" -> {
@@ -556,37 +779,40 @@ class MikrotikHttpServer(
                     val id = request.params["id"]?.ifBlank { null } ?: "prof_${UUID.randomUUID().toString().take(8)}"
                     repository.saveProfile(VoucherProfile(
                         id = id, name = name,
-                        timeLimitMinutes = request.params["timeLimitMinutes"]?.toIntOrNull() ?: 60,
-                        dataLimitMb = request.params["dataLimitMb"]?.toLongOrNull() ?: 1024L,
-                        downloadSpeedKbps = request.params["downloadSpeedKbps"]?.toIntOrNull() ?: 2048,
-                        uploadSpeedKbps = request.params["uploadSpeedKbps"]?.toIntOrNull() ?: 1024,
-                        priceDisplay = request.params["priceDisplay"] ?: "Free",
+                        timeLimitMinutes = request.params["timeLimitMinutes"]?.toIntOrNull()?.coerceAtLeast(0) ?: 60,
+                        dataLimitMb = request.params["dataLimitMb"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 1024L,
+                        downloadSpeedKbps = request.params["downloadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: 2048,
+                        uploadSpeedKbps = request.params["uploadSpeedKbps"]?.toIntOrNull()?.coerceAtLeast(0) ?: 1024,
+                        priceDisplay = request.params["priceDisplay"] ?: "مجاني",
                         description = request.params["description"] ?: ""
                     ))
                 }
-                sendRedirect(output, "/admin/profiles")
+                sendAdminRedirect(output, "/admin/profiles")
             }
 
             path == "/admin/profiles/delete" && method == "POST" -> {
                 request.params["profileId"]?.takeIf { it.isNotBlank() }?.let { repository.deleteProfile(it) }
-                sendRedirect(output, "/admin/profiles")
+                sendAdminRedirect(output, "/admin/profiles")
             }
 
             // ---- CLIENTS + PER-CLIENT SPEED / RESTRICTIONS ----
             path == "/admin/clients" && method == "GET" -> {
+                val vouchersMap = repository.getAllVouchersSync().associateBy { it.code }
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderClients(
                     config = config,
                     sessions = sessionMap.values.sortedBy { it.ipAddress },
                     statuses = sessionMap.keys.associateWith { clientStatus(it) },
                     blockedRecords = configRepository.blockedRecordsFlow.value,
                     restrictions = configRepository.restrictionsFlow.value,
-                    profiles = repository.getAllProfilesSync()
+                    profiles = repository.getAllProfilesSync(),
+                    vouchersByCode = vouchersMap,
+                    isPortalRunning = portalRunning
                 ))
             }
 
             path == "/admin/clients/kick" && method == "POST" -> {
                 request.params["ip"]?.takeIf { it.isNotBlank() }?.let { adminKickClient(it) }
-                sendRedirect(output, "/admin/clients")
+                sendAdminRedirect(output, "/admin/clients")
             }
 
             path == "/admin/clients/block" && method == "POST" -> {
@@ -597,23 +823,23 @@ class MikrotikHttpServer(
                     adminKickClient(ip)
                     onRulesDirty?.invoke()
                 }
-                sendRedirect(output, "/admin/clients")
+                sendAdminRedirect(output, "/admin/clients")
             }
 
             path == "/admin/clients/unblock" && method == "POST" -> {
                 val ip = request.params["ip"].orEmpty()
                 if (ip.isNotBlank()) { configRepository.unblockClient(ip); onRulesDirty?.invoke() }
-                sendRedirect(output, "/admin/clients")
+                sendAdminRedirect(output, "/admin/clients")
             }
 
             path == "/admin/clients/authorize" && method == "POST" -> {
-                val ip = request.params["ip"].orEmpty()
-                val mac = request.params["mac"].orEmpty()
+                val ip = request.params["ip"]?.trim().orEmpty()
+                val mac = request.params["mac"]?.trim().orEmpty()
                 val profile = request.params["profileId"]?.let { repository.getProfileById(it) }
                     ?: repository.getAllProfilesSync().firstOrNull() ?: VoucherProfile.DEFAULT_PROFILES.first()
-                val down = request.params["downKbps"]?.toIntOrNull() ?: profile.downloadSpeedKbps
-                val up = request.params["upKbps"]?.toIntOrNull() ?: profile.uploadSpeedKbps
-                if (ip.isNotBlank()) {
+                val down = (request.params["downKbps"]?.toIntOrNull() ?: profile.downloadSpeedKbps).coerceIn(0, 1_000_000)
+                val up = (request.params["upKbps"]?.toIntOrNull() ?: profile.uploadSpeedKbps).coerceIn(0, 1_000_000)
+                if (isValidIpv4(ip)) {
                     configRepository.unblockClient(ip)
                     val code = "MANUAL-${(1000..9999).random()}"
                     repository.insertVoucher(Voucher(
@@ -628,7 +854,7 @@ class MikrotikHttpServer(
                     manuallyAuthorizeClient(ip, mac, code, profile.copy(downloadSpeedKbps = down, uploadSpeedKbps = up))
                     onRulesDirty?.invoke()
                 }
-                sendRedirect(output, "/admin/clients")
+                sendAdminRedirect(output, "/admin/clients")
             }
 
             path == "/admin/clients/speed" && method == "POST" -> {
@@ -636,13 +862,13 @@ class MikrotikHttpServer(
                 val down = (request.params["downKbps"]?.toIntOrNull() ?: 0).coerceIn(0, 1_000_000)
                 val up = (request.params["upKbps"]?.toIntOrNull() ?: 0).coerceIn(0, 1_000_000)
                 if (ip.isNotBlank()) applyClientSpeed(ip, down, up)
-                sendRedirect(output, "/admin/clients")
+                sendAdminRedirect(output, "/admin/clients")
             }
 
             path == "/admin/clients/restrictions" && method == "GET" -> {
                 val key = request.params["ip"].orEmpty()
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderRestrictions(
-                    config, key, configRepository.restrictionsFlow.value.filter { it.clientKey == key || it.clientKey == "*" }
+                    config, key, configRepository.restrictionsFlow.value.filter { it.clientKey == key || it.clientKey == "*" }, portalRunning
                 ))
             }
 
@@ -655,27 +881,27 @@ class MikrotikHttpServer(
                     onRulesDirty?.invoke()
                     dnsFilterServer.start()
                 }
-                sendRedirect(output, "/admin/clients/restrictions?ip=${java.net.URLEncoder.encode(key, "UTF-8")}")
+                sendAdminRedirect(output, "/admin/clients/restrictions?ip=${AdminV4Templates.urlEncode(key)}")
             }
 
             path == "/admin/clients/restrictions/delete" && method == "POST" -> {
                 val key = request.params["clientKey"].orEmpty()
                 request.params["id"]?.let { configRepository.removeRestriction(it) }
                 onRulesDirty?.invoke()
-                sendRedirect(output, "/admin/clients/restrictions?ip=${java.net.URLEncoder.encode(key, "UTF-8")}")
+                sendAdminRedirect(output, "/admin/clients/restrictions?ip=${AdminV4Templates.urlEncode(key)}")
             }
 
             path == "/admin/clients/restrictions/toggle" && method == "POST" -> {
                 val key = request.params["clientKey"].orEmpty()
                 request.params["id"]?.let { configRepository.toggleRestriction(it) }
                 onRulesDirty?.invoke()
-                sendRedirect(output, "/admin/clients/restrictions?ip=${java.net.URLEncoder.encode(key, "UTF-8")}")
+                sendAdminRedirect(output, "/admin/clients/restrictions?ip=${AdminV4Templates.urlEncode(key)}")
             }
 
             // ---- FULL LOGIN PAGE CUSTOMIZATION ----
             path == "/admin/appearance" && method == "GET" -> {
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderAppearance(
-                    config, configRepository.loginCustomizationFlow.value, request.params["msg"]))
+                    config, configRepository.loginCustomizationFlow.value, request.params["msg"], portalRunning))
             }
 
             path == "/admin/appearance/save" && method == "POST" -> {
@@ -707,12 +933,12 @@ class MikrotikHttpServer(
                     fontFamily = request.params["fontFamily"]?.ifBlank { current.fontFamily } ?: current.fontFamily
                 )
                 configRepository.updateLoginCustomization(updated)
-                sendRedirect(output, "/admin/appearance?msg=Saved")
+                sendAdminRedirect(output, appendMsg("/admin/appearance", "تم حفظ التخصيص"))
             }
 
             path == "/admin/appearance/reset" && method == "POST" -> {
                 configRepository.resetLoginCustomization()
-                sendRedirect(output, "/admin/appearance?msg=Reset")
+                sendAdminRedirect(output, appendMsg("/admin/appearance", "تمت استعادة التصميم الافتراضي"))
             }
 
             path == "/admin/preview/login" -> {
@@ -720,40 +946,57 @@ class MikrotikHttpServer(
                 sendHtmlResponse(output, 200, "OK", PortalTemplateEngine.renderLoginPage(config, config.gatewayIp, c))
             }
 
-            // ---- SETTINGS ----
+            // ---- SETTINGS (FULL V4 PARITY) ----
             path == "/admin/settings" && method == "GET" ->
                 sendHtmlResponse(output, 200, "OK", AdminTemplateEngine.renderSettings(
-                    config, configRepository.credentialsFlow.value, configRepository.powerSaveFlow.value, request.params["msg"]))
+                    config, configRepository.credentialsFlow.value, configRepository.powerSaveFlow.value, request.params["msg"], portalRunning))
 
             path == "/admin/settings/save" && method == "POST" -> {
                 val requestedPort = request.params["serverPort"]?.toIntOrNull() ?: config.serverPort
                 val safePort = if (requestedPort == HTTPS_PORT) config.serverPort else requestedPort.coerceIn(1, 65535)
+                val rawGw = request.params["gatewayIp"]?.trim().orEmpty()
+                val rawHotspot = request.params["hotspotInterface"]?.trim().orEmpty()
+                val rawUpstream = request.params["upstreamInterface"]?.trim().orEmpty()
                 configRepository.updateConfig(config.copy(
                     portalTitle = request.params["portalTitle"] ?: config.portalTitle,
                     companyName = request.params["companyName"] ?: config.companyName,
                     welcomeMessage = request.params["welcomeMessage"] ?: config.welcomeMessage,
                     supportContact = request.params["supportContact"] ?: config.supportContact,
                     serverPort = safePort,
-                    gatewayIp = request.params["gatewayIp"]?.trim().orEmpty().ifBlank { config.gatewayIp },
-                    hotspotInterface = request.params["hotspotInterface"]?.trim().orEmpty().ifBlank { config.hotspotInterface },
-                    sessionCheckIntervalSeconds = (request.params["sessionCheckIntervalSeconds"]?.toIntOrNull() ?: config.sessionCheckIntervalSeconds).coerceIn(3, 300),
+                    gatewayIp = if (isValidIpv4(rawGw)) rawGw else config.gatewayIp,
+                    hotspotInterface = if (isValidIfaceName(rawHotspot)) rawHotspot else config.hotspotInterface,
+                    upstreamInterface = if (isValidIfaceName(rawUpstream)) rawUpstream else config.upstreamInterface,
+                    sessionCheckIntervalSeconds = (request.params["sessionCheckIntervalSeconds"]?.toIntOrNull() ?: config.sessionCheckIntervalSeconds).coerceIn(3, 120),
+                    watchdogIntervalSeconds = (request.params["watchdogIntervalSeconds"]?.toIntOrNull() ?: config.watchdogIntervalSeconds).coerceIn(6, 120),
+                    smartHttpsMode = request.params.containsKey("smartHttpsMode"),
+                    enableIpv6Guard = request.params.containsKey("enableIpv6Guard"),
+                    blockQuicAndDot = request.params.containsKey("blockQuicAndDot"),
+                    strictMacBinding = request.params.containsKey("strictMacBinding"),
+                    enableAutoHeal = request.params.containsKey("enableAutoHeal"),
+                    autoStartOnBoot = request.params.containsKey("autoStartOnBoot"),
+                    enableNatMasquerade = request.params.containsKey("enableNatMasquerade"),
                     enableTcThrottling = request.params.containsKey("enableTcThrottling"),
                     enableDnsmasqSpoofing = request.params.containsKey("enableDnsmasqSpoofing"),
                     enableAutoDropUnauth = request.params.containsKey("enableAutoDropUnauth"),
                     simulateTrafficInDemo = request.params.containsKey("simulateTrafficInDemo")
                 ))
                 configRepository.updatePowerSave(request.params.containsKey("powerSaveMode"))
-                sendRedirect(output, "/admin/settings?msg=Settings+saved")
+                onRulesDirty?.invoke()
+                sendAdminRedirect(output, appendMsg("/admin/settings", "تم حفظ الإعدادات وتطبيقها بنجاح"))
             }
 
             path == "/admin/settings/credentials" && method == "POST" -> {
+                val current = configRepository.credentialsFlow.value
                 val username = request.params["username"]?.trim().orEmpty()
-                val password = request.params["password"].orEmpty()
-                if (username.isNotBlank() && password.isNotBlank()) configRepository.updateCredentials(AdminCredentials(username, password))
-                sendRedirect(output, "/admin/settings?msg=Credentials+updated")
+                val newPassword = request.params["password"].orEmpty()
+                if (username.isNotBlank()) {
+                    val effectivePassword = if (newPassword.isNotBlank()) newPassword else current.password
+                    configRepository.updateCredentials(AdminCredentials(username, effectivePassword))
+                }
+                sendAdminRedirect(output, appendMsg("/admin/settings", "تم تحديث بيانات دخول الإدارة"))
             }
 
-            else -> sendRedirect(output, "/admin/dashboard")
+            else -> sendAdminRedirect(output, "/admin/dashboard")
         }
     }
 
