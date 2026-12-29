@@ -1,0 +1,6 @@
+{
+  "name": "MikroTik HotSpot V4",
+  "description": "نظام هوتسبوت احترافي بنمط مايكروتيك مع حساب فعلي للاستهلاك والوقت، فصل حقيقي عند النفاد، حماية ضد تحذيرات SSL، إصلاح ذاتي تلقائي، وإدارة الشبكات المتوفرة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
